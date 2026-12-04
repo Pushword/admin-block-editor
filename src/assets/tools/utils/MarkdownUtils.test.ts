@@ -139,9 +139,95 @@ describe('MarkdownUtils.convertInlineMarkdownToHtml', () => {
   })
 
   it('carries a link title into the anchor', () => {
-    expect(convert('[le site](https://x.fr "Le titre")')).toBe(
+    expect(convert('[le site](https://x.fr   "Le titre")')).toBe(
       '<a href="https://x.fr" title="Le titre">le site</a>',
     )
+  })
+
+  it('displays a web autolink after a hard break and escapes its query for HTML', () => {
+    expect(convert('Discover our activities:\\\n<https://example.test/guide_one?a=1&b=2>')).toBe(
+      'Discover our activities:<br><a href="https://example.test/guide_one?a=1&amp;b=2">https://example.test/guide_one?a=1&amp;b=2</a>',
+    )
+  })
+
+  it('round-trips an email autolink without treating address characters as mailto headers', () => {
+    const markdown = '<bookings?walks+fr@example.test>'
+    const html = '<a href="mailto:bookings%3Fwalks+fr@example.test">bookings?walks+fr@example.test</a>'
+
+    expect(convert(markdown)).toBe(html)
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown(html, false)).toBe(markdown)
+  })
+
+  it('does not render a malformed email address as an autolink', () => {
+    expect(convert('<bookings@example-.test>')).toBe('<bookings@example-.test>')
+  })
+
+  it('accepts single-character domain labels in email autolinks', () => {
+    expect(convert('<guide@x.y.example.test>')).toBe('<a href="mailto:guide@x.y.example.test">guide@x.y.example.test</a>')
+  })
+
+  it.each([
+    ['https://example.test/actual', 'https://example.test/label'],
+    ['mailto:actual@example.test', 'label@example.test'],
+  ])('keeps a different autolink-shaped label on %s', (href, label) => {
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown(`<a href="${href}">${label}</a>`, false))
+      .toBe(`[${label}](${href})`)
+  })
+
+  it('keeps bare autolink destinations with parentheses intact on export and reimport', () => {
+    const markdown = '<HTTP://example.test/a_(b)>'
+    const html = '<a href="HTTP://example.test/a_(b)">HTTP://example.test/a_(b)</a>'
+
+    expect(convert(markdown)).toBe(html)
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown(html, false)).toBe(markdown)
+  })
+
+  it('round-trips autolinks through normal cleanup without rewriting their destinations', () => {
+    vi.stubGlobal('pageHost', 'example.test')
+    try {
+      const markdown = 'See <https://offsite.test/guide_(a,b)?view=*&lang=en> or <https://example.test/guide_(test)>.'
+      const html = convert(markdown)
+
+      expect(MarkdownUtils.convertInlineHtmlToMarkdown(html)).toBe(markdown)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('restores every autolink in a paragraph with more than ten links', () => {
+    const markdown = Array.from({ length: 12 }, (_, index) => `<https://example.test/guide_(${index})>`).join(' ')
+
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown(convert(markdown))).toBe(markdown)
+  })
+
+  it('recognizes plain autolink anchors with extra space before the href', () => {
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown(
+      '<a  href="https://example.test/guide_(a,b)">https://example.test/guide_(a,b)</a>',
+    )).toBe('<https://example.test/guide_(a,b)>')
+  })
+
+  it('keeps link attributes when a web link has its destination as its label', () => {
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown(
+      '<a href="https://example.test" target="_blank">https://example.test</a>', false,
+    )).toBe('[https://example.test](https://example.test){target="_blank"}')
+  })
+
+  it('keeps a relative link in Markdown bracket notation when its label matches the destination', () => {
+    expect(MarkdownUtils.convertInlineHtmlToMarkdown('<a href="/activities">/activities</a>', false))
+      .toBe('[/activities](/activities)')
+  })
+
+  it('does not turn escaped autolinks or code spans into links', () => {
+    expect(convert(String.raw`\<https://literal.test>`)).not.toContain('<a ')
+    expect(convert('`<https://code.test>`')).not.toContain('<a ')
+  })
+
+  it.each([
+    '<span title="<https://title.test>">Details</span>',
+    "<span title='<https://title.test>'>Details</span>",
+    '<!--\n Example: 2 > 1. See <https://comment.test>\n-->',
+  ])('leaves autolinks inside HTML markup in %s alone', (markup) => {
+    expect(convert(markup)).toBe(markup)
   })
 
   it('keeps an image as markdown text', () => {

@@ -4832,6 +4832,12 @@ function loadMonaco() {
 	return globalThis.window.pwMonacoLoading;
 }
 // src/assets/tools/utils/MarkdownUtils.ts
+var autolinkPattern = /(?<!\\)<(?:(https?:\/\/[^<>"\s]+)|([a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*))>/i;
+var htmlMarkup = /<!--[\s\S]*?-->|<[a-zA-Z/!?][^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>/;
+var inlineLinksAndTags = new RegExp(`${/(#?)\[([^\]]+)\]\(([^){]+?)(?:\s+"([^"]*)")?\)(?:\{([^}]+)\})?/.source}|${autolinkPattern.source}|${htmlMarkup.source}`, "gi");
+function emailHref(address) {
+	return `mailto:${encodeURI(address).replace(/[?#&]/g, encodeURIComponent)}`;
+}
 /**
 * Utilitaires pour l'export Markdown
 */
@@ -5285,15 +5291,23 @@ var MarkdownUtils = class MarkdownUtils {
 		return MarkdownUtils.mapHtmlText(text, (prose) => prose.replace(new RegExp(`([^\\d\\s]+)${space}+,`, "gmu"), "$1,").replace(new RegExp(`([^\\d\\s]),${space}*(?=[^\\r\\n])`, "gmu"), "$1, ").replace(new RegExp(`([^\\d\\s]+)${space}+\\.(?=${space})`, "gmu"), "$1.").replace(new RegExp(`([^\\d\\s])\\.${space}+(?=[^\\r\\n])`, "gmu"), "$1. ").replace(/ &amp; /gi, " & ").replace(/&shy;/g, "").replace(new RegExp(`(\\S)${space}{2,}(?!\\n)`, "gmu"), "$1 "));
 	}
 	static mapHtmlText(text, transform) {
-		return text.split(/(<!--[\s\S]*?-->|<[a-zA-Z/!?][^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>)/g).map((part, index) => index % 2 === 1 ? part : transform(part)).join("");
+		return text.split(new RegExp(`(${htmlMarkup.source})`, "g")).map((part, index) => index % 2 === 1 ? part : transform(part)).join("");
 	}
 	static convertInlineHtmlToMarkdown(html, cleanup = true) {
+		const autolinks = [];
+		html = html.replace(/<a\s+href="([^"]*)">([^<]+)<\/a>/gi, (anchor, href, label) => {
+			const autolink = `<${decode(label)}>`;
+			const match = autolinkPattern.exec(autolink);
+			if (match?.[0] !== autolink) return anchor;
+			if ((match[1] ?? emailHref(match[2])) !== decode(href)) return anchor;
+			return `<!--\u0000${autolinks.push(autolink) - 1}\u0000-->`;
+		});
 		if (cleanup) html = MarkdownUtils.fixer(html);
 		html = decode(html);
 		html = html.replace(/<code(?: [^>]*)?>(.+?)<\/code>/gi, "`$1`");
 		html = MarkdownUtils.escapeLiteralMarkdownText(html);
 		const markdown = html.replace(/<(b|strong|em|i|a[^>]*)> /gi, " <$1>").replace(/ <\/(b|strong|em|i|a[^>]*)>/gi, "</$1> ").replace(/<(b|strong)(?: [^>]*)?>([\s\S]+?)<\/(b|strong)>/gi, "**$2**").replace(/<(i|em)(?: [^>]*)?>([\s\S]+?)<\/(i|em)>/gi, "_$2_").replace(/<s(?: [^>]*)?>([\s\S]+?)<\/s>/gi, "~~$1~~").replace(/<sup(?: [^>]*)?>([\s\S]+?)<\/sup>/gi, "^$1^").replace(/<sub(?: [^>]*)?>([\s\S]+?)<\/sub>/gi, "~$1~").replace(/<u(?: [^>]*)?>([\s\S]+?)<\/u>/gi, "<u>$1</u>").replace(/<small(?: [^>]*)?>([\s\S]+?)<\/small>/gi, "<small>$1</small>").replace(/<mark(?: [^>]*)?>([\s\S]+?)<\/mark>/gi, "<mark>$1</mark>").replace(/<a>([\s\S]*?)<\/a>/gi, "$1").replace(/<a\s+([^>]+)>([\s\S]+?)<\/a>/gi, (_match, attrString, text) => MarkdownUtils.convertAnchorToMarkdown(attrString, text)).replace(/<br\s*\/?>/gi, "\n").replace(/<div>/gi, "\n").replace(/<\/div>/gi, "");
-		return MarkdownUtils.normalizeTypography(markdown);
+		return MarkdownUtils.normalizeTypography(markdown).replace(/<!--\u0000(\d+)\u0000-->/g, (_placeholder, index) => autolinks[Number(index)]);
 	}
 	static escapeLiteralMarkdownText(html) {
 		return MarkdownUtils.mapUnprotected(html, (text) => MarkdownUtils.mapHtmlText(text, (prose) => prose.replace(/(!\[[^\]]*\]\([^)]*\))|([\\*])/g, (match, image) => image ?? "\\" + match)));
@@ -5448,6 +5462,23 @@ var MarkdownUtils = class MarkdownUtils {
 		}
 		return `<a ${attributes.join(" ")}>`;
 	}
+	static startsWithAutolink(markdown) {
+		return markdown.search(autolinkPattern) === 0;
+	}
+	static containsAutolink(markdown) {
+		return MarkdownUtils.convertAutolinksToHtml(markdown) !== markdown;
+	}
+	static convertAutolinksToHtml(markdown) {
+		if (!autolinkPattern.test(markdown)) return markdown;
+		return MarkdownUtils.mapUnprotected(markdown, (text) => MarkdownUtils.renderInlineLinks(text, (link) => link));
+	}
+	static renderInlineLinks(markdown, renderAutolink, renderMarkdownLink) {
+		return markdown.replace(inlineLinksAndTags, (markup, hash, text, href, title, attrs, url, email) => {
+			if (url !== void 0 || email !== void 0) return renderAutolink(`<a href="${escape(url ?? emailHref(email))}">${escape(url ?? email)}</a>`);
+			if (href === void 0 || renderMarkdownLink === void 0) return markup;
+			return renderMarkdownLink(MarkdownUtils.anchorOpeningTag(href, title, attrs, hash === "#"), text);
+		});
+	}
 	/**
 	* Code spans, images and link tags are held out while emphasis is converted:
 	* an underscore in a URL, an alt or a code span must not open an <i>. An
@@ -5461,7 +5492,8 @@ var MarkdownUtils = class MarkdownUtils {
 		const held = [];
 		const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
 		const restore = (text) => text.replace(/\u0000(\d+)\u0000/g, (_match, index) => restore(held[Number(index)] ?? ""));
-		return restore(markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, (image) => hold(image)).replace(/`(.+?)`/g, (_match, code) => hold(`<code class="inline-code">${code}</code>`)).replace(/\\([\\*])/g, (_match, literal) => hold(literal)).replace(/(#?)\[([^\]]+)\]\(([^){]+?)(?:\s+"([^"]*)")?\)(?:\{([^}]+)\})?/g, (_match, hash, text, href, title, attrs) => hold(MarkdownUtils.anchorOpeningTag(href, title, attrs, hash === "#")) + text + hold("</a>")).replace(/\*\*([\s\S]+?)\*\*/g, "<b>$1</b>").replace(/(?<![\p{L}\p{N}_])_(?!\s)([\s\S]+?)(?<!\s)_(?![\p{L}\p{N}_])/gu, "<i>$1</i>").replace(/~~([\s\S]+?)~~/g, "<s class=\"cdx-strikethrough\">$1</s>").replace(/(?: {2,}|\\)\n/g, "<br>"));
+		const withoutLiterals = markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, (image) => hold(image)).replace(/`(.+?)`/g, (_match, code) => hold(`<code class="inline-code">${code}</code>`)).replace(/\\([\\*])/g, (_match, literal) => hold(literal));
+		return restore(MarkdownUtils.renderInlineLinks(withoutLiterals, hold, (openingTag, text) => hold(openingTag) + text + hold("</a>")).replace(/\*\*([\s\S]+?)\*\*/g, "<b>$1</b>").replace(/(?<![\p{L}\p{N}_])_(?!\s)([\s\S]+?)(?<!\s)_(?![\p{L}\p{N}_])/gu, "<i>$1</i>").replace(/~~([\s\S]+?)~~/g, "<s class=\"cdx-strikethrough\">$1</s>").replace(/(?: {2,}|\\)\n/g, "<br>"));
 	}
 	static async loadPrettier() {
 		await Promise.all([loadScriptOnce("/bundles/pushwordadminblockeditor/prettier/standalone.js"), loadScriptOnce("/bundles/pushwordadminblockeditor/prettier/markdown.js")]);
@@ -5885,6 +5917,7 @@ var Paragraph = class extends r$1 {
 	static isItMarkdownExported(markdown) {
 		const trimmed = markdown.trim();
 		if (/^<(?:mark|small)>/i.test(trimmed)) return true;
+		if (MarkdownUtils.startsWithAutolink(trimmed)) return true;
 		return ![
 			"<",
 			"{",
@@ -9849,8 +9882,8 @@ var Quote = class extends m {
 		const quoteText = MarkdownUtils.fromBlockquote(quoteLines).join("<br>").trim();
 		const block = editor.blocks.insert("quote");
 		editor.blocks.update(block.id, {
-			text: quoteText,
-			caption
+			text: MarkdownUtils.convertAutolinksToHtml(quoteText),
+			caption: MarkdownUtils.convertAutolinksToHtml(caption)
 		}, tunes);
 	}
 	static isItMarkdownExported(markdown) {

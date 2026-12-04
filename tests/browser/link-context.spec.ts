@@ -3,6 +3,38 @@ import { test, expect, render, saveAndReload } from './fixtures'
 
 const text = "example mon texte sélectionné suite de l'ancre"
 
+test('Markdown web autolinks remain intact after saving and reopening a paragraph', async ({ editorPage: page }) => {
+  const markdown = 'Discover our activities:\\\n<https://example.test/activities_(a,b)?view=*&lang=en>\n\n<https://example.test/contact>'
+  await page.evaluate(async source => {
+    const holder = document.querySelector<HTMLElement>('.editorjs-holder')!
+    await new window.EditorJsParseMarkdown(window.editors[holder.id], source).parseMarkdown()
+  }, markdown)
+
+  await saveAndReload(page)
+
+  for (const address of ['https://example.test/activities_(a,b)?view=*&lang=en', 'https://example.test/contact']) {
+    const link = page.locator('.ce-paragraph').getByRole('link', { name: address })
+    await expect(link).toBeVisible()
+    await expect(link).toHaveAttribute('href', address)
+  }
+})
+
+test('Markdown autolinks are visible in a quote and its attribution', async ({ editorPage: page }) => {
+  await page.evaluate(async () => {
+    const holder = document.querySelector<HTMLElement>('.editorjs-holder')!
+    await new window.EditorJsParseMarkdown(window.editors[holder.id],
+      '> Source <https://example.test/source>\n> — <cite><guide@example.test></cite>',
+    ).parseMarkdown()
+  })
+
+  const source = page.locator('.cdx-quote__text').getByRole('link', { name: 'https://example.test/source' })
+  const email = page.locator('.cdx-quote__caption').getByRole('link', { name: 'guide@example.test' })
+  await expect(source).toBeVisible()
+  await expect(source).toHaveAttribute('href', 'https://example.test/source')
+  await expect(email).toBeVisible()
+  await expect(email).toHaveAttribute('href', 'mailto:guide@example.test')
+})
+
 async function selectLink(page: Page, start = 8, end = 29, backward = false): Promise<void> {
   const field = page.locator('.ce-paragraph').first()
   await field.focus()

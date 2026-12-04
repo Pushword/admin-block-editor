@@ -4,6 +4,15 @@ import * as he from 'he'
 import { jsonrepair } from 'jsonrepair'
 import { loadScriptOnce } from './loadScript'
 
+const autolinkPattern = /(?<!\\)<(?:(https?:\/\/[^<>"\s]+)|([a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*))>/i
+const htmlMarkup = /<!--[\s\S]*?-->|<[a-zA-Z/!?][^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>/
+const markdownLink = /(#?)\[([^\]]+)\]\(([^){]+?)(?:\s+"([^"]*)")?\)(?:\{([^}]+)\})?/
+const inlineLinksAndTags = new RegExp(`${markdownLink.source}|${autolinkPattern.source}|${htmlMarkup.source}`, 'gi')
+
+function emailHref(address: string): string {
+  return `mailto:${encodeURI(address).replace(/[?#&]/g, encodeURIComponent)}`
+}
+
 export interface BlockTuneDataPushword extends BlockTuneData {
   anchor?: string
   textAlign?: string
@@ -678,16 +687,25 @@ export class MarkdownUtils {
   }
 
   private static mapHtmlText(text: string, transform: (prose: string) => string): string {
-    const markup =
-      /(<!--[\s\S]*?-->|<[a-zA-Z/!?][^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>)/g
-
     return text
-      .split(markup)
+      .split(new RegExp(`(${htmlMarkup.source})`, 'g'))
       .map((part, index) => (index % 2 === 1 ? part : transform(part)))
       .join('')
   }
 
   static convertInlineHtmlToMarkdown(html: string, cleanup = true): string {
+    // A plain autolink must keep its URL through prose cleanup and typography.
+    const autolinks: string[] = []
+    html = html.replace(/<a\s+href="([^"]*)">([^<]+)<\/a>/gi, (anchor, href, label) => {
+      const autolink = `<${he.decode(label)}>`
+      const match = autolinkPattern.exec(autolink)
+      if (match?.[0] !== autolink) return anchor
+
+      const destination = match[1] ?? emailHref(match[2]!)
+      if (destination !== he.decode(href)) return anchor
+
+      return `<!--\u0000${autolinks.push(autolink) - 1}\u0000-->`
+    })
     if (cleanup) {
       html = MarkdownUtils.fixer(html)
     }
@@ -723,6 +741,8 @@ export class MarkdownUtils {
     // Straighten AFTER the <code> conversion so code spans (converted
     // elements and literal backticks alike) keep their bytes.
     return MarkdownUtils.normalizeTypography(markdown)
+      // eslint-disable-next-line no-control-regex -- The placeholder uses NUL delimiters absent from HTML.
+      .replace(/<!--\u0000(\d+)\u0000-->/g, (_placeholder, index) => autolinks[Number(index)]!)
   }
 
   private static escapeLiteralMarkdownText(html: string): string {
@@ -927,6 +947,35 @@ export class MarkdownUtils {
     return `<a ${attributes.join(' ')}>`
   }
 
+  static startsWithAutolink(markdown: string): boolean {
+    return markdown.search(autolinkPattern) === 0
+  }
+
+  static containsAutolink(markdown: string): boolean {
+    return MarkdownUtils.convertAutolinksToHtml(markdown) !== markdown
+  }
+
+  static convertAutolinksToHtml(markdown: string): string {
+    if (!autolinkPattern.test(markdown)) return markdown
+
+    return MarkdownUtils.mapUnprotected(markdown, (text) => MarkdownUtils.renderInlineLinks(text, (link) => link))
+  }
+
+  private static renderInlineLinks(
+    markdown: string,
+    renderAutolink: (link: string) => string,
+    renderMarkdownLink?: (openingTag: string, text: string) => string,
+  ): string {
+    return markdown.replace(inlineLinksAndTags, (markup, hash, text, href, title, attrs, url, email) => {
+      if (url !== undefined || email !== undefined) {
+        const destination = url ?? emailHref(email)
+        return renderAutolink(`<a href="${he.escape(destination)}">${he.escape(url ?? email)}</a>`)
+      }
+      if (href === undefined || renderMarkdownLink === undefined) return markup
+      return renderMarkdownLink(MarkdownUtils.anchorOpeningTag(href, title, attrs, hash === '#'), text)
+    })
+  }
+
   /**
    * Code spans, images and link tags are held out while emphasis is converted:
    * an underscore in a URL, an alt or a code span must not open an <i>. An
@@ -945,17 +994,16 @@ export class MarkdownUtils {
 
     // Images before code spans: backticks in an alt stay text, and a code span
     // around an image still gets it back because restore() recurses.
-    const html = markdown
+    const withoutLiterals = markdown
       .replace(/!\[[^\]]*\]\([^)]*\)/g, (image) => hold(image))
       .replace(/`(.+?)`/g, (_match, code: string) => hold(`<code class="inline-code">${code}</code>`))
       // A literal star must stay out of the emphasis rules; paired backslashes
       // consume each other so only an odd backslash run escapes the star.
       .replace(/\\([\\*])/g, (_match, literal: string) => hold(literal))
-      .replace(
-        /(#?)\[([^\]]+)\]\(([^){]+?)(?:\s+"([^"]*)")?\)(?:\{([^}]+)\})?/g,
-        (_match, hash: string, text: string, href: string, title?: string, attrs?: string) =>
-          hold(MarkdownUtils.anchorOpeningTag(href, title, attrs, hash === '#')) + text + hold('</a>'),
-      )
+
+    const html = MarkdownUtils.renderInlineLinks(
+      withoutLiterals, hold, (openingTag, text) => hold(openingTag) + text + hold('</a>'),
+    )
       .replace(/\*\*([\s\S]+?)\*\*/g, '<b>$1</b>')
       .replace(/(?<![\p{L}\p{N}_])_(?!\s)([\s\S]+?)(?<!\s)_(?![\p{L}\p{N}_])/gu, '<i>$1</i>')
       .replace(/~~([\s\S]+?)~~/g, '<s class="cdx-strikethrough">$1</s>')
